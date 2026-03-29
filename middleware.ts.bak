@@ -1,0 +1,148 @@
+import { type NextRequest, NextResponse } from 'next/server';
+import { createMiddlewareClient } from '@/lib/supabase/middleware';
+
+/**
+ * Route protection configuration
+ * Defines which routes require authentication and specific roles
+ */
+const PROTECTED_ROUTES = {
+  // Routes that require any authentication
+  authenticated: ['/home', '/market', '/report', '/profile'],
+  
+  // Routes that require verified resident status
+  verified_resident: ['/market/sell', '/report/submit'],
+  
+  // Routes only for RT Admins
+  rt_admin: ['/dashboard'],
+  
+  // Routes only for Super Admin
+  super_admin: ['/admin'],
+};
+
+/**
+ * Public routes that should redirect away if user is already logged in
+ */
+const AUTH_ROUTES = ['/login', '/register'];
+
+/**
+ * Default redirect paths based on user role
+ */
+const ROLE_REDIRECTS = {
+  super_admin: '/admin',
+  rt_admin: '/dashboard',
+  resident: '/home',
+};
+
+/**
+ * Middleware for authentication and role-based access control
+ * 
+ * Features:
+ * - Refreshes Supabase session tokens
+ * - Protects authenticated routes
+ * - Redirects based on user roles
+ * - Handles RT code-based access
+ */
+export async function middleware(request: NextRequest) {
+  let response = NextResponse.next({
+    request: {
+      headers: request.headers,
+    },
+  });
+
+  const { supabase, response: supabaseResponse } = createMiddlewareClient(request);
+  response = supabaseResponse;
+
+  // Refresh session and get user data
+  const {
+    data: { session },
+  } = await supabase.auth.getSession();
+
+  const pathname = request.nextUrl.pathname;
+
+  // If no session, handle unauthenticated access
+  if (!session) {
+    // Allow public routes (home, landing page, etc.)
+    const isPublicRoute = !PROTECTED_ROUTES.authenticated.some((route) =>
+      pathname.startsWith(route)
+    );
+    const isAuthRoute = AUTH_ROUTES.some((route) => pathname.startsWith(route));
+
+    if (!isPublicRoute && !isAuthRoute) {
+      // Redirect to login for protected routes
+      const loginUrl = new URL('/login', request.url);
+      loginUrl.searchParams.set('redirect', pathname);
+      return NextResponse.redirect(loginUrl);
+    }
+
+    // Allow access to public/auth routes
+    return response;
+  }
+
+  // User is authenticated, get their profile
+  const { data: profile } = await supabase
+    .from('users')
+    .select('role, rt_code, is_verified')
+    .eq('auth_id', session.user.id)
+    .single();
+
+  if (!profile) {
+    // Profile doesn't exist, redirect to register to complete setup
+    return NextResponse.redirect(new URL('/register', request.url));
+  }
+
+  const userRole = profile.role as keyof typeof ROLE_REDIRECTS;
+  const isVerified = profile.is_verified;
+  const userRtCode = profile.rt_code;
+
+  // Check if trying to access auth routes while logged in
+  const isAuthRoute = AUTH_ROUTES.some((route) => pathname.startsWith(route));
+  if (isAuthRoute) {
+    // Redirect to appropriate dashboard based on role
+    const redirectPath = ROLE_REDIRECTS[userRole] || '/home';
+    return NextResponse.redirect(new URL(redirectPath, request.url));
+  }
+
+  // Role-based access control for admin routes
+  if (pathname.startsWith('/admin') && userRole !== 'super_admin') {
+    return NextResponse.redirect(new URL('/home', request.url));
+  }
+
+  if (pathname.startsWith('/dashboard') && userRole !== 'rt_admin') {
+    return NextResponse.redirect(new URL('/home', request.url));
+  }
+
+  // Check verified resident routes
+  if (PROTECTED_ROUTES.verified_resident.some((route) => pathname.startsWith(route))) {
+    if (!isVerified && userRole === 'resident') {
+      // Redirect unverified residents to verification page
+      return NextResponse.redirect(new URL('/profile/verify', request.url));
+    }
+  }
+
+  // RT-specific access control
+  // Example: RT Admin can only access their own RT's dashboard
+  if (pathname.match(/^\/dashboard\/rt\/([\w-]+)/)) {
+    const requestedRt = pathname.split('/')[3];
+    if (userRole === 'rt_admin' && userRtCode !== requestedRt) {
+      return NextResponse.redirect(new URL('/home', request.url));
+    }
+  }
+
+  return response;
+}
+
+/**
+ * Configure which routes the middleware should run on
+ */
+export const config = {
+  matcher: [
+    /*
+     * Match all request paths except:
+     * - _next/static (static files)
+     * - _next/image (image optimization files)
+     * - favicon.ico (favicon file)
+     * - public files (public folder)
+     */
+    '/((?!_next/static|_next/image|favicon.ico|.*\\.(?:svg|png|jpg|jpeg|gif|webp)$).*)',
+  ],
+};
